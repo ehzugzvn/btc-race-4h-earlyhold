@@ -1,7 +1,9 @@
 // EARLY HOLD — btc-race-4h-20261129-1500 (V2)
 // High-beta variant: buy early and hold through the window, with a 2.5%
 // trailing-stop emergency brake. Before the core entry fires, it scalps
-// one-bar dips of at least 4 bps for quick +6 bps / +12 bps exits.
+// one-bar dips of at least 4 bps for quick +6 bps / +12 bps exits. Once the
+// core is +1% up it sells half (partial exit), and the freed cash keeps
+// scalping dips on top of the open core position until the trail brakes.
 // All math is integer (bigint) on raw closes at price_scale 5, so two runs
 // on the same bars produce byte-identical orders. No clock, no randomness,
 // no environment reads: every decision comes from bars + hello.seed.
@@ -13,7 +15,6 @@ const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 200;
 const LEG_NOTIONAL = 100_000_000n; // $100 in quote units (USDC, 6 decimals)
 const CORE_LEGS = 10;
-const CORE_EXIT_LEGS = 5;
 const MIN_NOTIONAL = 100_000_000n; // $100; a sell below this must empty the position
 
 // Thresholds, all in basis points (integer math on raw closes).
@@ -40,6 +41,10 @@ interface BotState {
   cooldown: number;
   done: boolean;
   dipEntry: bigint;
+  partialDone: boolean; // +1% partial exit already taken on the core position
+  inCore: boolean; // a core position is open (stays true through dip scalps)
+  entryAvg: bigint; // close at the core entry batch (+1% partial reference)
+  preDipQty: bigint; // core remainder qty when a dip was bought on top of it
 }
 
 const s: BotState = {
@@ -50,6 +55,10 @@ const s: BotState = {
   cooldown: 0,
   done: false,
   dipEntry: 0n,
+  partialDone: false,
+  inCore: false,
+  entryAvg: 0n,
+  preDipQty: 0n,
 };
 
 /** Return in bps of `now` vs `then`, truncated toward zero (bigint division). */
@@ -134,15 +143,49 @@ await runBars({
       if (qty === 0n) {
         // Entry fills never landed: fall back to FLAT and allow a fresh entry.
         s.mode = 'FLAT';
+        s.inCore = false;
         s.held = 0;
       } else {
         s.held++;
         if (close > s.peak) s.peak = close;
         if (close * CORE_TRAIL_DEN < s.peak * CORE_TRAIL_NUM) {
-          const orders = sellOrders(state, qty, CORE_EXIT_LEGS, close);
+          // Core exit: sell everything in N legs, N = min(10, value / $100).
+          const value = legValue(state, qty, close);
+          let legs = Number(value / LEG_NOTIONAL);
+          if (legs > 10) legs = 10;
+          if (legs < 1) legs = 1;
+          const orders = sellOrders(state, qty, legs, close);
           s.mode = 'FLAT';
+          s.inCore = false;
           s.done = true; // latch: no re-entry after the core exit
           s.held = 0;
+          return orders;
+        }
+        // Partial exit: at +1% over the core entry, sell half the position
+        // in up to 5 legs of qty/10; fewer legs when half is worth < $500
+        // so every leg stays >= $100 (half < $100: skip this bar).
+        if (!s.partialDone && s.entryAvg > 0n && close * 1000n >= s.entryAvg * 1010n) {
+          const halfQty = qty / 2n;
+          const halfValue = legValue(state, halfQty, close);
+          if (halfQty > 0n && halfValue >= LEG_NOTIONAL) {
+            let legs = Number(halfValue / LEG_NOTIONAL);
+            if (legs > 5) legs = 5;
+            if (legs < 1) legs = 1;
+            const orders = sellOrders(state, halfQty, legs, close);
+            s.partialDone = true;
+            return orders;
+          }
+        }
+        // Baseline dip scalp on top of the open core position, funded by
+        // the cash the partial exit freed (only after the partial exit).
+        if (s.partialDone && prev !== null && oneBar < DIP_ENTRY_BPS && state.cash >= LEG_NOTIONAL) {
+          const orders: OrderInput[] = [
+            { side: 'buy', symbol: SYMBOL, notional_quote_units: LEG_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS },
+          ];
+          s.mode = 'DIP';
+          s.held = 0;
+          s.dipEntry = close;
+          s.preDipQty = qty;
           return orders;
         }
         return [];
@@ -154,6 +197,7 @@ await runBars({
       const qty = positionQty(state);
       if (qty === 0n) {
         s.mode = 'FLAT';
+        s.inCore = false;
         s.held = 0;
         s.cooldown = DIP_COOLDOWN;
       } else {
@@ -163,8 +207,16 @@ await runBars({
         const stop = close * DIP_SL_DEN <= s.dipEntry * DIP_SL_NUM;
         const timedOut = s.held >= DIP_MAX_HELD;
         if (bounce || target || stop || timedOut) {
-          const orders = sellOrders(state, qty, 1, close);
-          s.mode = 'FLAT';
+          // When the dip was bought on top of an open core position, sell
+          // only the dip quantity and return to CORE; otherwise sell all.
+          let sellQty = s.inCore ? qty - s.preDipQty : qty;
+          if (s.inCore && sellQty > 0n && sellQty < qty && legValue(state, sellQty, close) < LEG_NOTIONAL) {
+            // A non-emptying sell must be worth >= $100: top the dip leg up
+            // from the core remainder (shortfall is at most a few cents).
+            while (sellQty < qty && legValue(state, sellQty, close) < LEG_NOTIONAL) sellQty++;
+          }
+          const orders = sellQty > 0n ? sellOrders(state, sellQty, 1, close) : [];
+          s.mode = s.inCore ? 'CORE' : 'FLAT';
           s.held = 0;
           s.cooldown = DIP_COOLDOWN;
           return orders;
@@ -183,6 +235,9 @@ await runBars({
             s.mode = 'CORE';
             s.peak = close;
             s.held = 0;
+            s.entryAvg = close;
+            s.inCore = true;
+            s.partialDone = false;
             return orders;
           }
         }
@@ -194,6 +249,7 @@ await runBars({
         s.mode = 'DIP';
         s.held = 0;
         s.dipEntry = close;
+        s.preDipQty = 0n;
         return orders;
       }
     }
